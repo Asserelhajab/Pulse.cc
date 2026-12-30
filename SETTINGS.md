@@ -1,6 +1,8 @@
+> Legacy demo reference. For the reusable PHO library, see [the documentation](docs/README.md).
+
 # Settings reference
 
-Generated from `src/PHO.client.lua`. Read these from `PlayerGui.PHOUI.State`. Buttons store no attribute.
+Generated from `PHO.client.lua`. Read these from `PlayerGui.PHOUI.State`. Buttons store no attribute.
 
 ## Legit Bot
 

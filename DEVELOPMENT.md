@@ -1,3 +1,5 @@
+> Legacy demo reference. For the reusable PHO library, see [the documentation](docs/README.md).
+
 # PHO developer guide
 
 Written from reading the source; not run in Roblox.

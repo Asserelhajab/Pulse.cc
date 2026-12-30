@@ -1,0 +1,17 @@
+{
+  "name": "PHO-Demo",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "$className": "ReplicatedStorage",
+      "PHO": { "$path": "src" }
+    },
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterPlayerScripts": {
+        "$className": "StarterPlayerScripts",
+        "PHODemo": { "$path": "examples/demo.client.luau" }
+      }
+    }
+  }
+}
