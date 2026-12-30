@@ -1,0 +1,1382 @@
+<?xml version='1.0' encoding='utf-8'?>
+<roblox version="4">
+  <Item class="ModuleScript" referent="RBX00000001">
+    <Properties>
+      <string name="Name">PHO</string>
+      <ProtectedString name="Source">--!nonstrict
+-- PHO UI 1.0.0. Require this ModuleScript from a client LocalScript.
+local RunService = game:GetService("RunService")
+local Window = require(script.Window)
+local Theme = require(script.Theme)
+local PHO = { Version = "1.0.0", DefaultTheme = Theme.Default }
+
+function PHO.CreateWindow(options)
+	assert(RunService:IsClient(), "PHO.CreateWindow must run on the client in a LocalScript")
+	return Window.new(options or {})
+end
+
+return table.freeze(PHO)
+</ProtectedString>
+    </Properties>
+    <Item class="ModuleScript" referent="RBX00000002">
+      <Properties>
+        <string name="Name">Blur</string>
+        <ProtectedString name="Source">--!nonstrict
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+local Util = require(script.Parent.Util)
+local Blur = {}
+Blur.__index = Blur
+
+function Blur.new(settings, duration)
+	local self = setmetatable({
+		Enabled = settings.Enabled, Size = settings.Size, _duration = duration,
+		_open = false, _dead = false, _generation = 0,
+	}, Blur)
+	self._effect = Util.new("BlurEffect", Lighting, {
+		Name = "PHO_MenuBlur_" .. HttpService:GenerateGUID(false), Size = 0, Enabled = false,
+	})
+	return self
+end
+
+function Blur:_update(instant)
+	self._generation += 1
+	local generation = self._generation
+	if self._complete then self._complete:Disconnect() self._complete = nil end
+	if self._tween then self._tween:Cancel() self._tween = nil end
+	local target = self.Enabled and self._open and self.Size or 0
+	self._effect.Enabled = target &gt; 0 or self._effect.Size &gt; 0
+	if instant or self._duration == 0 then
+		self._effect.Size = target
+		self._effect.Enabled = target &gt; 0
+		return
+	end
+	local tween = TweenService:Create(self._effect,
+		TweenInfo.new(self._duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Size = target })
+	self._tween = tween
+	self._complete = tween.Completed:Connect(function(status)
+		if self._dead or generation ~= self._generation then return end
+		if status == Enum.PlaybackState.Completed then self._effect.Enabled = target &gt; 0 end
+		if self._complete then self._complete:Disconnect() self._complete = nil end
+		self._tween = nil
+	end)
+	tween:Play()
+end
+
+function Blur:SetOpen(open, instant)
+	if self._dead then return end
+	self._open = open
+	self:_update(instant)
+end
+
+function Blur:Configure(settings)
+	assert(not self._dead, "Blur is destroyed")
+	assert(type(settings) == "table", "Blur settings must be a table")
+	if settings.Enabled ~= nil then assert(type(settings.Enabled) == "boolean", "Blur.Enabled must be boolean") end
+	if settings.Size ~= nil then Util.number(settings.Size, "Blur.Size", 0, 56) end
+	if settings.Enabled ~= nil then self.Enabled = settings.Enabled end
+	if settings.Size ~= nil then self.Size = settings.Size end
+	self:_update(false)
+end
+
+function Blur:SetDuration(duration)
+	self._duration = duration
+	self:_update(true)
+end
+
+function Blur:Destroy()
+	if self._dead then return end
+	self._dead = true
+	self._generation += 1
+	if self._complete then self._complete:Disconnect() end
+	if self._tween then self._tween:Cancel() end
+	self._effect:Destroy()
+end
+
+return Blur
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX00000003">
+      <Properties>
+        <string name="Name">Controls</string>
+        <ProtectedString name="Source">--!nonstrict
+local UIS = game:GetService("UserInputService")
+local Util = require(script.Parent.Util)
+local Signal = require(script.Parent.Signal)
+local Controls = {}
+local Handle = {}
+Handle.__index = Handle
+
+local function alive(self)
+	assert(not self._dead and not self._window._dead, "Control is destroyed")
+end
+
+function Handle:GetValue()
+	alive(self)
+	return self._value
+end
+
+function Handle:_canInput()
+	return not self._dead and not self.Disabled and self._window:_canUse(self._section._tab)
+end
+
+function Handle:SetValue(value, silent)
+	alive(self)
+	assert(self._normalize, "This control has no value")
+	value = self._normalize(value)
+	if value == self._value then return self end
+	self._value = value
+	self._window._values[self.Id] = value
+	self:_paint()
+	if not silent then
+		self.Changed:Fire(value)
+		if not self._dead and not self._window._dead then self._window.Changed:Fire(self.Id, value) end
+	end
+	return self
+end
+
+function Handle:SetDisabled(disabled)
+	alive(self)
+	assert(type(disabled) == "boolean", "Disabled must be boolean")
+	self.Disabled = disabled
+	if disabled and self._window._dragOwner == self then self._window:_stopDrag() end
+	if disabled and self._close then self:_close() end
+	if disabled and self._box then self._box:ReleaseFocus() end
+	if disabled and self._window._capturing == self then
+		self._window._capturing = nil
+		self._capturing = false
+	end
+	self:_paint()
+	return self
+end
+
+function Handle:SetText(text)
+	alive(self)
+	assert(type(text) == "string", "Text must be a string")
+	self._text = text
+	self._caption.Text = text
+	return self
+end
+
+function Handle:Destroy()
+	if self._dead then return end
+	self._dead = true
+	local window = self._window
+	if window._dragOwner == self then window:_stopDrag() end
+	if window._capturing == self then window._capturing = nil end
+	if self._close then self:_close() end
+	if self.Id and window._controls[self.Id] == self then
+		window._controls[self.Id] = nil
+		window._values[self.Id] = nil
+	end
+	self._section._handles[self] = nil
+	window._handles[self] = nil
+	self._maid:Destroy()
+end
+
+local function create(section, kind, options, height, normalizer, default)
+	assert(not section._dead and not section._window._dead, "Section is destroyed")
+	options = options or {}
+	assert(type(options) == "table", "Control options must be a table")
+	assert(options.Callback == nil or type(options.Callback) == "function", "Callback must be a function")
+	assert(options.Disabled == nil or type(options.Disabled) == "boolean", "Disabled must be boolean")
+	local window = section._window
+	local id = options.Id
+	if normalizer then
+		Util.string(id, "Control.Id")
+		assert(not window._controls[id], "Duplicate control Id: " .. id)
+		default = normalizer(default)
+	end
+	local text = options.Text or id or kind
+	assert(type(text) == "string", "Control.Text must be a string")
+	section._order += 1
+	local frame = Util.new("Frame", section._content, {
+		Name = id or kind, BackgroundTransparency = 1, BorderSizePixel = 0,
+		Size = UDim2.new(1, 0, 0, height), LayoutOrder = section._order,
+	})
+	local self = setmetatable({
+		Id = id, Kind = kind, Instance = frame, Disabled = options.Disabled == true,
+		_window = window, _section = section, _maid = Util.janitor(), _dead = false,
+		_text = text, _value = default, _default = default, _normalize = normalizer,
+		Changed = Signal.new(), _themePaint = function() end,
+	}, Handle)
+	self._maid:Add(frame)
+	self._maid:Add(self.Changed)
+	function self:_paint()
+		self._themePaint(window._theme)
+	end
+	self._maid:Add(window:_bindTheme(function() if not self._dead then self:_paint() end end))
+	self._maid:Add(frame.Destroying:Connect(function() self:Destroy() end))
+	if normalizer then window._controls[id] = self window._values[id] = default end
+	section._handles[self] = true
+	window._handles[self] = true
+	if options.Callback and normalizer then self.Changed:Connect(options.Callback) end
+	return self
+end
+
+local function interactive(self, button)
+	local over = false
+	self._maid:Add(button.MouseEnter:Connect(function() over = true self:_paint() end))
+	self._maid:Add(button.MouseLeave:Connect(function() over = false self:_paint() end))
+	self._isOver = function() return over and not self.Disabled end
+end
+
+function Controls.Toggle(section, options)
+	options = options or {}
+	local function normalize(value)
+		assert(type(value) == "boolean", "Toggle value must be boolean")
+		return value
+	end
+	local default = options.Default
+	if default == nil then default = false end
+	local self = create(section, "Toggle", options, 32, normalize, default)
+	local hit = Util.button(self.Instance, "", { Size = UDim2.fromScale(1, 1) })
+	local box = Util.new("Frame", hit, { Position = UDim2.fromOffset(2, 6), Size = UDim2.fromOffset(20, 20), BorderSizePixel = 0 })
+	Util.corner(box, 4)
+	local edge = Util.stroke(box, self._window._theme.Border)
+	local check = Util.label(box, "✓", { TextSize = 17, TextXAlignment = Enum.TextXAlignment.Center, Size = UDim2.fromScale(1, 1) })
+	self._caption = Util.label(hit, self._text, { Position = UDim2.fromOffset(34, 5), Size = UDim2.new(1, -34, 0, 22) })
+	interactive(self, hit)
+	self._themePaint = function(t)
+		box.BackgroundColor3 = t.Background
+		edge.Color = self:_isOver() and t.Hover or t.Border
+		check.Visible = self._value
+		check.TextColor3 = t.Accent
+		check.TextTransparency = self.Disabled and 0.6 or 0
+		self._caption.TextColor3 = self.Disabled and t.Hover or (self._value and t.Text or t.Muted)
+		hit.Selectable = not self.Disabled
+	end
+	self._maid:Add(hit.Activated:Connect(function() if self:_canInput() then self:SetValue(not self._value) end end))
+	self:_paint()
+	return self
+end
+
+function Controls.Slider(section, options)
+	options = options or {}
+	local minimum = options.Min == nil and 0 or Util.number(options.Min, "Slider.Min")
+	local maximum = options.Max == nil and 100 or Util.number(options.Max, "Slider.Max")
+	assert(maximum &gt; minimum, "Slider.Max must be greater than Slider.Min")
+	local step = options.Step == nil and 1 or Util.number(options.Step, "Slider.Step")
+	assert(step &gt; 0, "Slider.Step must be greater than zero")
+	Util.number(maximum - minimum, "Slider range")
+	Util.number((maximum - minimum) / step, "Slider step count")
+	local suffix = options.Suffix or ""
+	assert(type(suffix) == "string", "Slider.Suffix must be a string")
+	local function normalize(value)
+		Util.number(value, "Slider value")
+		value = math.clamp(value, minimum, maximum)
+		if value == maximum then return maximum end
+		local snapped = minimum + math.floor((value - minimum) / step + 0.5) * step
+		return math.clamp(tonumber(string.format("%.10g", snapped)), minimum, maximum)
+	end
+	local self = create(section, "Slider", options, 61, normalize, options.Default == nil and minimum or options.Default)
+	self._caption = Util.label(self.Instance, self._text, { Size = UDim2.new(1, -86, 0, 23) })
+	local entry = Util.new("TextBox", self.Instance, {
+		Name = "Value", Size = UDim2.fromOffset(82, 23), Position = UDim2.new(1, -82, 0, 0),
+		BackgroundTransparency = 1, ClearTextOnFocus = false, Text = "", BorderSizePixel = 0,
+		TextSize = 13, Font = Enum.Font.GothamMedium, TextXAlignment = Enum.TextXAlignment.Right,
+	})
+	self._box = entry
+	local track = Util.button(self.Instance, "", {
+		Name = "Track", Position = UDim2.fromOffset(0, 31), Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 0,
+	})
+	Util.corner(track, 4)
+	local border = Util.stroke(track, self._window._theme.Border)
+	local fill = Util.new("Frame", track, { Name = "Fill", BorderSizePixel = 0, Size = UDim2.fromScale(0, 1) })
+	Util.corner(fill, 4)
+	interactive(self, track)
+	self._themePaint = function(t)
+		self._caption.TextColor3 = self.Disabled and t.Hover or t.Muted
+		entry.TextColor3 = self.Disabled and t.Hover or t.Text
+		entry.TextEditable = not self.Disabled
+		entry.Text = tostring(self._value) .. suffix
+		track.BackgroundColor3 = t.Background
+		track.Selectable = not self.Disabled
+		border.Color = self:_isOver() and t.Hover or t.Border
+		fill.BackgroundColor3 = t.Accent
+		fill.BackgroundTransparency = self.Disabled and 0.65 or 0
+		fill.Size = UDim2.fromScale((self._value - minimum) / (maximum - minimum), 1)
+	end
+	self._maid:Add(entry.FocusLost:Connect(function()
+		if self._dead or self._window._dead then return end
+		if not self.Disabled then
+			local text = entry.Text
+			if #suffix &gt; 0 and text:sub(-#suffix) == suffix then text = text:sub(1, -#suffix - 1) end
+			local value = tonumber(text)
+			if Util.finite(value) then self:SetValue(value) end
+		end
+		if not self._dead then self:_paint() end
+	end))
+	self._maid:Add(track.InputBegan:Connect(function(input)
+		if self.Disabled or not Util.pointer(input) then return end
+		self._window:_startDrag(self, input, function(point)
+			local ratio = (point.X - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X)
+			self:SetValue(minimum + math.clamp(ratio, 0, 1) * (maximum - minimum))
+		end)
+	end))
+	self._maid:Add(UIS.InputBegan:Connect(function(input, processed)
+		if processed or self.Disabled or not self._window:_canUse(section._tab) then return end
+		local selected = game:GetService("GuiService").SelectedObject
+		if selected ~= track then return end
+		if input.KeyCode == Enum.KeyCode.Left or input.KeyCode == Enum.KeyCode.DPadLeft then self:SetValue(self._value - step) end
+		if input.KeyCode == Enum.KeyCode.Right or input.KeyCode == Enum.KeyCode.DPadRight then self:SetValue(self._value + step) end
+	end))
+	self:_paint()
+	return self
+end
+
+local function choices(items)
+	assert(type(items) == "table" and #items &gt; 0, "Dropdown.Options must be a nonempty array")
+	local seen, result = {}, {}
+	for index, value in ipairs(items) do
+		Util.string(value, "Dropdown option")
+		assert(not seen[value], "Duplicate dropdown option: " .. value)
+		seen[value] = true
+		result[index] = value
+	end
+	for key in pairs(items) do
+		assert(type(key) == "number" and key % 1 == 0 and key &gt;= 1 and key &lt;= #result, "Dropdown.Options must be a dense array")
+	end
+	return result
+end
+
+function Controls.Dropdown(section, options)
+	options = options or {}
+	local items = choices(options.Options)
+	local function normalize(value)
+		assert(table.find(items, value), "Dropdown value is not in Options: " .. tostring(value))
+		return value
+	end
+	local self = create(section, "Dropdown", options, 66, normalize, options.Default or items[1])
+	self._caption = Util.label(self.Instance, self._text)
+	local hit = Util.button(self.Instance, "", { Position = UDim2.fromOffset(0, 27), Size = UDim2.new(1, 0, 0, 31), BackgroundTransparency = 0 })
+	Util.corner(hit, 5)
+	local edge = Util.stroke(hit, self._window._theme.Border)
+	local preview = Util.label(hit, "", { Position = UDim2.fromOffset(10, 4), Size = UDim2.new(1, -38, 0, 22) })
+	local arrow = Util.label(hit, "⌄", { Position = UDim2.new(1, -26, 0, 3), Size = UDim2.fromOffset(20, 22), TextSize = 19 })
+	local popup = Util.new("ScrollingFrame", self._window._overlay, {
+		Name = "Dropdown_" .. self.Id, BorderSizePixel = 0, Visible = false, Active = true,
+		ScrollBarThickness = 4, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
+		Size = UDim2.fromOffset(280, 100), ZIndex = 51, ClipsDescendants = true,
+	})
+	Util.corner(popup, 5)
+	local popupEdge = Util.stroke(popup, self._window._theme.Border)
+	Util.new("UIListLayout", popup, { SortOrder = Enum.SortOrder.LayoutOrder })
+	self._maid:Add(popup)
+	self._popup, self._popupAnchor = popup, hit
+	local itemMaid = Util.janitor()
+	self._maid:Add(function() itemMaid:Destroy() end)
+	local buttons = {}
+	function self:_close()
+		popup.Visible = false
+		arrow.Rotation = 0
+		if self._window._popup == self then self._window._popup = nil end
+	end
+	local function rebuild()
+		itemMaid:Destroy()
+		itemMaid = Util.janitor()
+		table.clear(buttons)
+		for i, item in ipairs(items) do
+			local b = Util.button(popup, item, { Size = UDim2.new(1, -5, 0, 30), LayoutOrder = i, ZIndex = 52, BackgroundTransparency = 0, TextXAlignment = Enum.TextXAlignment.Left })
+			Util.new("UIPadding", b, { PaddingLeft = UDim.new(0, 10) })
+			itemMaid:Add(b)
+			itemMaid:Add(b.Activated:Connect(function()
+				if self:_canInput() then
+					self:_close()
+					self:SetValue(item)
+				end
+			end))
+			buttons[i] = b
+		end
+	end
+	function self:SetOptions(newItems, requestedDefault, silent)
+		alive(self)
+		local nextItems = choices(newItems)
+		local nextValue = requestedDefault or (table.find(nextItems, self._value) and self._value) or nextItems[1]
+		assert(table.find(nextItems, nextValue), "Requested dropdown value is not in Options")
+		self:_close()
+		items = nextItems
+		self._default = table.find(items, self._default) and self._default or items[1]
+		rebuild()
+		self:SetValue(nextValue, silent)
+		self:_paint()
+		return self
+	end
+	interactive(self, hit)
+	self._themePaint = function(t)
+		self._caption.TextColor3 = self.Disabled and t.Hover or t.Muted
+		hit.BackgroundColor3 = t.Background
+		hit.Selectable = not self.Disabled
+		edge.Color = self:_isOver() and t.Hover or t.Border
+		preview.Text = self._value
+		preview.TextColor3 = self.Disabled and t.Hover or t.Text
+		arrow.TextColor3 = t.Muted
+		popup.BackgroundColor3 = t.Surface
+		popup.ScrollBarImageColor3 = t.Accent
+		popupEdge.Color = t.Border
+		for i, b in ipairs(buttons) do
+			b.TextColor3 = items[i] == self._value and t.Accent or t.Text
+			b.BackgroundColor3 = items[i] == self._value and t.Raised or t.Surface
+		end
+	end
+	self._maid:Add(hit.Activated:Connect(function()
+		if not self:_canInput() then return end
+		local open = popup.Visible
+		self._window:_closePopup()
+		if open then return end
+		self._window:_positionPopup(self, math.min(180, #items * 30 + 2))
+		self._window._popup = self
+		popup.Visible = true
+		arrow.Rotation = 180
+	end))
+	self._maid:Add(section._tab._scroll:GetPropertyChangedSignal("CanvasPosition"):Connect(function() self:_close() end))
+	rebuild()
+	self:_paint()
+	return self
+end
+
+function Controls.Textbox(section, options)
+	options = options or {}
+	local maxLength = options.MaxLength == nil and 256 or Util.number(options.MaxLength, "Textbox.MaxLength", 0, 10000)
+	assert(maxLength % 1 == 0, "Textbox.MaxLength must be an integer")
+	local placeholder = options.Placeholder or "Enter text"
+	assert(type(placeholder) == "string", "Textbox.Placeholder must be a string")
+	local function normalize(value)
+		assert(type(value) == "string", "Textbox value must be a string")
+		local length = utf8.len(value)
+		assert(length, "Textbox value must be valid UTF-8")
+		if length &gt; maxLength then
+			local boundary = utf8.offset(value, maxLength + 1)
+			return value:sub(1, boundary - 1)
+		end
+		return value
+	end
+	local self = create(section, "Textbox", options, 66, normalize, options.Default or "")
+	self._caption = Util.label(self.Instance, self._text)
+	local box = Util.new("TextBox", self.Instance, {
+		Name = "Input", Position = UDim2.fromOffset(0, 27), Size = UDim2.new(1, 0, 0, 31),
+		Text = self._value, PlaceholderText = placeholder, Font = Enum.Font.GothamMedium,
+		TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false,
+		BorderSizePixel = 0, MultiLine = false,
+	})
+	Util.new("UIPadding", box, { PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9) })
+	Util.corner(box, 5)
+	local edge = Util.stroke(box, self._window._theme.Border)
+	self._box = box
+	self._themePaint = function(t)
+		self._caption.TextColor3 = self.Disabled and t.Hover or t.Muted
+		box.Text = self._value
+		box.BackgroundColor3 = t.Background
+		box.TextColor3 = self.Disabled and t.Hover or t.Text
+		box.PlaceholderColor3 = t.Muted
+		box.TextEditable = not self.Disabled
+		edge.Color = t.Border
+	end
+	self._maid:Add(box.FocusLost:Connect(function()
+		if self._dead or self._window._dead then return end
+		if not self.Disabled then self:SetValue(box.Text) end
+		if not self._dead then self:_paint() end
+	end))
+	self:_paint()
+	return self
+end
+
+function Controls.Button(section, options)
+	options = options or {}
+	local self = create(section, "Button", options, 40)
+	local button = Util.button(self.Instance, self._text, { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 0 })
+	Util.corner(button, 5)
+	local edge = Util.stroke(button, self._window._theme.Border)
+	self._caption = button
+	interactive(self, button)
+	function self:Press()
+		alive(self)
+		if not self.Disabled then Util.call(options.Callback) end
+		return self
+	end
+	self._themePaint = function(t)
+		button.TextColor3 = self.Disabled and t.Hover or t.Text
+		button.BackgroundColor3 = t.Raised
+		button.Selectable = not self.Disabled
+		edge.Color = self:_isOver() and t.Accent or t.Border
+	end
+	self._maid:Add(button.Activated:Connect(function() if self:_canInput() then self:Press() end end))
+	self:_paint()
+	return self
+end
+
+function Controls.Label(section, options)
+	options = type(options) == "string" and { Text = options } or options or {}
+	local height = options.Height == nil and 44 or Util.number(options.Height, "Label.Height", 22, 1000)
+	local self = create(section, "Label", options, height)
+	self._caption = Util.label(self.Instance, self._text, {
+		Size = UDim2.fromScale(1, 1), TextWrapped = true,
+		TextTruncate = Enum.TextTruncate.None, TextYAlignment = Enum.TextYAlignment.Top,
+	})
+	self._themePaint = function(t) self._caption.TextColor3 = self.Disabled and t.Hover or t.Muted end
+	self:_paint()
+	return self
+end
+
+function Controls.Keybind(section, options)
+	options = options or {}
+	assert(options.OnPressed == nil or type(options.OnPressed) == "function", "OnPressed must be a function")
+	local function normalize(value)
+		assert(typeof(value) == "EnumItem" and value.EnumType == Enum.KeyCode and value ~= Enum.KeyCode.Unknown,
+			"Keybind value must be a non-Unknown Enum.KeyCode")
+		return value
+	end
+	local self = create(section, "Keybind", options, 40, normalize, options.Default or Enum.KeyCode.K)
+	self.Pressed = Signal.new()
+	self._maid:Add(self.Pressed)
+	if options.OnPressed then self.Pressed:Connect(options.OnPressed) end
+	self._caption = Util.label(self.Instance, self._text, { Size = UDim2.new(1, -110, 0, 30) })
+	local hit = Util.button(self.Instance, "", { Position = UDim2.new(1, -100, 0, 0), Size = UDim2.fromOffset(100, 30), BackgroundTransparency = 0 })
+	Util.corner(hit, 5)
+	local edge = Util.stroke(hit, self._window._theme.Border)
+	self._themePaint = function(t)
+		self._caption.TextColor3 = self.Disabled and t.Hover or t.Muted
+		hit.Text = self._capturing and "Press a key" or self._value.Name
+		hit.TextColor3 = self.Disabled and t.Hover or t.Accent
+		hit.BackgroundColor3 = t.Background
+		hit.Selectable = not self.Disabled
+		edge.Color = t.Border
+	end
+	self._maid:Add(hit.Activated:Connect(function()
+		if not self:_canInput() then return end
+		self._window:_cancelCapture()
+		self._window._capturing = self
+		self._capturing = true
+		self:_paint()
+	end))
+	self._maid:Add(UIS.InputBegan:Connect(function(input, processed)
+		if self._dead or self.Disabled or processed or UIS:GetFocusedTextBox() then return end
+		if self._window._capturing or self._window._consumedInput == input then return end
+		if input.KeyCode == self._value and self._window:_canUse(section._tab) then self.Pressed:Fire(input) end
+	end))
+	self:_paint()
+	return self
+end
+
+return Controls
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX00000004">
+      <Properties>
+        <string name="Name">Logo</string>
+        <ProtectedString name="Source">--!nonstrict
+-- Original PHO logo masks preserved from the supplied source.
+--[[
+The MIT License (MIT)
+
+Copyright (c) 2014-2022 Omar Cornut
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+]]
+return {
+	["#logo_one"]={{0,0,2,1},{16,0,3,1},{29,0,3,1},{33,0,13,1},{55,0,2,1},{60,0,13,1},{81,0,2,1},{102,0,1,1},{108,0,2,1},{0,1,3,1},{15,1,4,1},{28,1,4,1},{33,1,13,1},{55,1,3,1},{60,1,13,1},{81,1,3,1},{101,1,3,1},{107,1,3,1},{0,2,4,1},{15,2,4,1},{28,2,4,1},{34,2,12,1},{55,2,4,1},{61,2,12,1},{81,2,4,1},{101,2,4,1},{107,2,4,1},{0,3,4,1},{14,3,5,1},{27,3,5,1},{40,3,6,1},{55,3,4,1},{68,3,5,1},{81,3,4,1},{100,3,5,1},{107,3,4,1},{0,4,5,1},{14,4,5,1},{27,4,5,1},{41,4,5,1},{55,4,4,1},{68,4,5,1},{81,4,4,1},{100,4,5,1},{107,4,5,1},{0,5,5,1},{14,5,5,1},{27,5,5,1},{41,5,5,1},{55,5,4,1},{68,5,5,1},{81,5,4,1},{99,5,5,1},{107,5,5,1},{0,6,5,1},{14,6,5,1},{27,6,5,1},{41,6,5,1},{55,6,4,1},{69,6,4,1},{81,6,4,1},{99,6,5,1},{108,6,5,1},{0,7,5,1},{14,7,5,1},{27,7,5,1},{41,7,5,1},{55,7,4,1},{70,7,3,1},{81,7,4,1},{99,7,5,1},{108,7,5,1},{0,8,5,1},{14,8,5,1},{27,8,5,1},{41,8,5,1},{55,8,4,1},{71,8,2,1},{81,8,4,1},{98,8,5,1},{109,8,4,1},{0,9,5,1},{14,9,5,1},{27,9,5,1},{41,9,5,1},{55,9,4,1},{81,9,4,1},{98,9,5,1},{109,9,5,1},{0,10,5,1},{8,10,11,1},{27,10,5,1},{41,10,5,1},{55,10,4,1},{62,10,9,1},{81,10,4,1},{97,10,5,1},{110,10,4,1},{0,11,5,1},{7,11,12,1},{27,11,5,1},{41,11,5,1},{55,11,4,1},{61,11,10,1},{81,11,4,1},{97,11,5,1},{110,11,5,1},{0,12,5,1},{6,12,13,1},{27,12,5,1},{41,12,5,1},{55,12,4,1},{61,12,9,1},{81,12,4,1},{96,12,5,1},{104,12,11,1},{0,13,5,1},{7,13,12,1},{27,13,5,1},{41,13,5,1},{55,13,4,1},{61,13,8,1},{81,13,4,1},{96,13,5,1},{103,13,13,1},{0,14,5,1},{14,14,5,1},{27,14,5,1},{41,14,5,1},{55,14,4,1},{81,14,4,1},{96,14,5,1},{102,14,14,1},{0,15,5,1},{14,15,5,1},{27,15,5,1},{41,15,5,1},{55,15,4,1},{71,15,2,1},{81,15,4,1},{95,15,5,1},{103,15,14,1},{0,16,5,1},{14,16,5,1},{27,16,5,1},{41,16,5,1},{55,16,4,1},{70,16,3,1},{81,16,4,1},{95,16,5,1},{112,16,5,1},{0,17,5,1},{14,17,5,1},{27,17,5,1},{41,17,5,1},{55,17,4,1},{69,17,4,1},{81,17,4,1},{94,17,5,1},{113,17,5,1},{0,18,5,1},{14,18,5,1},{27,18,5,1},{41,18,5,1},{55,18,4,1},{69,18,4,1},{81,18,4,1},{94,18,5,1},{113,18,5,1},{0,19,5,1},{14,19,5,1},{27,19,5,1},{41,19,5,1},{55,19,4,1},{68,19,5,1},{81,19,4,1},{94,19,4,1},{114,19,5,1},{0,20,5,1},{14,20,5,1},{27,20,6,1},{41,20,5,1},{55,20,4,1},{68,20,5,1},{81,20,4,1},{93,20,5,1},{114,20,5,1},{0,21,5,1},{14,21,5,1},{27,21,11,1},{41,21,5,1},{55,21,4,1},{61,21,12,1},{81,21,4,1},{94,21,4,1},{115,21,4,1},{1,22,4,1},{14,22,4,1},{27,22,12,1},{41,22,4,1},{56,22,3,1},{61,22,12,1},{82,22,3,1},{94,22,3,1},{115,22,3,1},{2,23,3,1},{14,23,3,1},{28,23,11,1},{41,23,3,1},{57,23,2,1},{60,23,13,1},{83,23,2,1},{95,23,2,1},{116,23,1,1}},
+	["#logo_two"]={{27,23,2,1},{29,23,19,2},{48,23,3,1},{24,24,1,1},{25,24,1,2},{26,24,26,3},{52,24,1,2},{53,24,1,1},{23,25,1,1},{24,25,30,3},{54,25,1,2},{55,25,1,1},{23,26,1,2},{24,26,32,3},{56,26,1,2},{22,27,1,1},{23,27,34,3},{57,27,1,2},{58,27,1,1},{22,28,1,1},{23,28,35,3},{58,28,1,2},{22,29,1,2},{23,29,36,3},{59,29,1,1},{22,30,1,2},{23,30,36,3},{59,30,1,2},{22,31,1,2},{23,31,36,3},{59,31,1,2},{22,32,9,1},{31,32,16,2},{47,32,13,3},{32,33,17,1},{49,33,11,3},{32,34,18,1},{50,34,10,3},{32,35,18,1},{50,35,1,2},{51,35,9,3},{61,35,2,1},{31,36,20,1},{51,36,8,3},{59,36,1,2},{61,36,2,1},{31,37,20,1},{51,37,8,3},{59,37,1,2},{61,37,1,2},{62,37,1,1},{31,38,20,1},{51,38,8,3},{59,38,1,1},{61,38,1,3},{62,38,1,2},{31,39,19,1},{50,39,1,2},{51,39,7,3},{58,39,1,2},{59,39,2,1},{61,39,1,3},{62,39,1,2},{31,40,19,1},{50,40,1,2},{51,40,6,3},{57,40,1,2},{58,40,2,1},{60,40,1,2},{61,40,1,3},{62,40,1,2},{30,41,20,1},{50,41,6,3},{56,41,1,2},{57,41,2,1},{59,41,1,2},{60,41,2,3},{62,41,1,2},{30,42,20,1},{50,42,3,3},{53,42,2,2},{55,42,4,1},{59,42,3,3},{62,42,1,1},{29,43,28,1},{57,43,1,2},{58,43,4,3},{62,43,1,1},{29,44,26,1},{55,44,1,2},{56,44,6,3},{29,45,4,1},{33,45,20,2},{53,45,8,3},{61,45,1,2},{27,46,1,1},{28,46,1,2},{29,46,32,3},{61,46,1,1},{26,47,1,1},{27,47,33,3},{60,47,1,2},{25,48,1,1},{26,48,34,3},{60,48,1,1},{25,49,1,2},{26,49,33,3},{59,49,1,2},{25,50,34,3},{59,50,1,1},{24,51,1,1},{25,51,33,3},{58,51,1,1},{24,52,1,1},{25,52,32,3},{57,52,1,1},{24,53,1,2},{25,53,30,3},{55,53,1,2},{56,53,1,1},{24,54,1,2},{25,54,28,3},{53,54,1,2},{54,54,1,1},{24,55,1,2},{25,55,25,3},{50,55,2,2},{52,55,1,1},{24,56,1,2},{25,56,11,3},{36,56,11,2},{47,56,3,1},{24,57,1,2},{25,57,5,3},{30,57,2,2},{32,57,16,1},{24,58,1,2},{25,58,2,3},{27,58,1,2},{28,58,4,1},{32,58,3,2},{35,58,12,1},{24,59,2,2},{26,59,3,1},{29,59,1,2},{30,59,5,3},{35,59,1,2},{36,59,10,1},{24,60,1,2},{25,60,3,1},{28,60,7,3},{35,60,1,2},{36,60,8,1},{26,61,1,1},{27,61,8,3},{35,61,1,2},{36,61,7,1},{25,62,1,1},{26,62,9,3},{35,62,1,2},{36,62,5,1},{25,63,1,2},{26,63,9,3},{35,63,1,2},{36,63,4,1},{25,64,1,2},{26,64,9,3},{35,64,1,2},{36,64,1,1},{24,65,1,1},{25,65,10,3},{35,65,1,2},{24,66,1,1},{25,66,10,3},{35,66,1,2},{24,67,1,1},{25,67,10,3},{35,67,1,2},{24,68,1,1},{25,68,10,3},{35,68,1,2},{24,69,1,1},{25,69,10,3},{35,69,1,2},{24,70,1,1},{25,70,10,3},{35,70,1,1},{24,71,1,1},{25,71,9,3},{34,71,1,1},{24,72,1,1},{25,72,7,3},{32,72,1,2},{33,72,1,1},{24,73,1,1},{25,73,5,3},{30,73,1,2},{31,73,1,1},{24,74,5,1}},
+}
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX00000005">
+      <Properties>
+        <string name="Name">Signal</string>
+        <ProtectedString name="Source">--!nonstrict
+-- Synchronous notification with deterministic order and isolated listener errors.
+local Signal = {}
+Signal.__index = Signal
+
+function Signal.new()
+	return setmetatable({ _listeners = {}, _next = 0, _dead = false }, Signal)
+end
+
+function Signal:Connect(callback)
+	assert(not self._dead, "Signal is destroyed")
+	assert(type(callback) == "function", "Listener must be a function")
+	self._next += 1
+	local id, owner = self._next, self
+	local connection = { Connected = true }
+	function connection:Disconnect()
+		if not self.Connected then return end
+		self.Connected = false
+		owner._listeners[id] = nil
+	end
+	self._listeners[id] = { callback = callback, connection = connection }
+	return connection
+end
+
+function Signal:Once(callback)
+	local connection
+	connection = self:Connect(function(...)
+		connection:Disconnect()
+		callback(...)
+	end)
+	return connection
+end
+
+function Signal:Fire(...)
+	if self._dead then return end
+	local snapshot = {}
+	for id, listener in pairs(self._listeners) do
+		table.insert(snapshot, { id = id, listener = listener })
+	end
+	table.sort(snapshot, function(a, b) return a.id &lt; b.id end)
+	for _, entry in ipairs(snapshot) do
+		local listener = entry.listener
+		if self._dead then break end
+		if listener.connection.Connected then
+			local ok, failure = pcall(listener.callback, ...)
+			if not ok then warn("PHO listener: " .. tostring(failure)) end
+		end
+	end
+end
+
+function Signal:Destroy()
+	if self._dead then return end
+	self._dead = true
+	for _, listener in pairs(self._listeners) do listener.connection.Connected = false end
+	table.clear(self._listeners)
+end
+
+return Signal
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX00000006">
+      <Properties>
+        <string name="Name">Theme</string>
+        <ProtectedString name="Source">--!nonstrict
+local Theme = {}
+Theme.Default = table.freeze({
+	Background = Color3.fromRGB(26, 26, 26),
+	Surface = Color3.fromRGB(32, 32, 32),
+	Raised = Color3.fromRGB(41, 41, 41),
+	Border = Color3.fromRGB(50, 50, 50),
+	Text = Color3.fromRGB(245, 242, 243),
+	Muted = Color3.fromRGB(157, 153, 154),
+	Accent = Color3.fromRGB(174, 139, 148),
+	Hover = Color3.fromRGB(75, 75, 75),
+})
+
+function Theme.resolve(overrides, base)
+	assert(overrides == nil or type(overrides) == "table", "Theme must be a table")
+	local result = {}
+	for key, value in pairs(base or Theme.Default) do result[key] = value end
+	for key, value in pairs(overrides or {}) do
+		assert(Theme.Default[key] ~= nil, "Unknown theme token: " .. tostring(key))
+		assert(typeof(value) == "Color3", "Theme colors must be Color3 values")
+		result[key] = value
+	end
+	return result
+end
+
+return Theme
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX00000007">
+      <Properties>
+        <string name="Name">Util</string>
+        <ProtectedString name="Source">--!nonstrict
+local Util = {}
+
+function Util.finite(value)
+	return type(value) == "number" and value == value and math.abs(value) &lt; math.huge
+end
+
+function Util.number(value, name, minimum, maximum)
+	assert(Util.finite(value), name .. " must be a finite number")
+	if minimum then assert(value &gt;= minimum, name .. " is below its minimum") end
+	if maximum then assert(value &lt;= maximum, name .. " is above its maximum") end
+	return value
+end
+
+function Util.string(value, name)
+	assert(type(value) == "string" and #value &gt; 0, name .. " must be a nonempty string")
+	return value
+end
+
+function Util.new(className, parent, properties)
+	local instance = Instance.new(className)
+	for key, value in pairs(properties or {}) do instance[key] = value end
+	instance.Parent = parent
+	return instance
+end
+
+function Util.corner(parent, radius)
+	return Util.new("UICorner", parent, { CornerRadius = UDim.new(0, radius or 5) })
+end
+
+function Util.stroke(parent, color)
+	return Util.new("UIStroke", parent, {
+		Color = color, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	})
+end
+
+function Util.label(parent, text, properties)
+	local options = {
+		Name = "Label", Text = text, BackgroundTransparency = 1, BorderSizePixel = 0,
+		Font = Enum.Font.GothamMedium, TextSize = 14, TextColor3 = Color3.new(1, 1, 1),
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		Size = UDim2.new(1, 0, 0, 22), RichText = false,
+	}
+	for key, value in pairs(properties or {}) do options[key] = value end
+	return Util.new("TextLabel", parent, options)
+end
+
+function Util.button(parent, text, properties)
+	local options = {
+		Name = "Button", Text = text or "", AutoButtonColor = false,
+		BackgroundTransparency = 1, BorderSizePixel = 0, Active = true,
+		Font = Enum.Font.GothamMedium, TextSize = 14, TextColor3 = Color3.new(1, 1, 1),
+		Size = UDim2.new(1, 0, 0, 32), Selectable = true,
+	}
+	for key, value in pairs(properties or {}) do options[key] = value end
+	return Util.new("TextButton", parent, options)
+end
+
+function Util.inside(object, point)
+	local position, size = object.AbsolutePosition, object.AbsoluteSize
+	return point.X &gt;= position.X and point.Y &gt;= position.Y
+		and point.X &lt;= position.X + size.X and point.Y &lt;= position.Y + size.Y
+end
+
+function Util.pointer(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+function Util.copy(values)
+	local result = {}
+	for key, value in pairs(values) do result[key] = value end
+	return result
+end
+
+function Util.call(callback, ...)
+	if not callback then return end
+	local ok, failure = pcall(callback, ...)
+	if not ok then warn("PHO callback: " .. tostring(failure)) end
+end
+
+function Util.janitor()
+	local cleanup = { _items = {}, _dead = false }
+	local function dispose(item)
+		if type(item) == "function" then item()
+		elseif typeof(item) == "RBXScriptConnection" or (type(item) == "table" and item.Disconnect) then item:Disconnect()
+		else item:Destroy() end
+	end
+	function cleanup:Add(item)
+		if self._dead then dispose(item) else table.insert(self._items, item) end
+		return item
+	end
+	function cleanup:Destroy()
+		if self._dead then return end
+		self._dead = true
+		for i = #self._items, 1, -1 do
+			local ok, failure = pcall(dispose, self._items[i])
+			if not ok then warn("PHO cleanup: " .. tostring(failure)) end
+		end
+		table.clear(self._items)
+	end
+	return cleanup
+end
+
+return Util
+</ProtectedString>
+      </Properties>
+    </Item>
+    <Item class="ModuleScript" referent="RBX00000008">
+      <Properties>
+        <string name="Name">Window</string>
+        <ProtectedString name="Source">--!nonstrict
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local Util = require(script.Parent.Util)
+local Signal = require(script.Parent.Signal)
+local Theme = require(script.Parent.Theme)
+local Blur = require(script.Parent.Blur)
+local Controls = require(script.Parent.Controls)
+local Logo = require(script.Parent.Logo)
+local Window, Tab, Section = {}, {}, {}
+Window.__index, Tab.__index, Section.__index = Window, Tab, Section
+
+local function alive(self)
+	assert(not self._dead, "Window is destroyed")
+end
+
+local function keyCode(key)
+	assert(typeof(key) == "EnumItem" and key.EnumType == Enum.KeyCode and key ~= Enum.KeyCode.Unknown,
+		"ToggleKey must be a non-Unknown Enum.KeyCode")
+	return key
+end
+
+local function paintLogo(parent, mask, x, y, color, maid)
+	local frame = Util.new("Frame", parent, {
+		Name = "Logo", BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(120, 98),
+	})
+	local runs = {}
+	for _, row in ipairs(mask) do
+		local run = Util.new("Frame", frame, {
+			Name = "Ink", BorderSizePixel = 0, Position = UDim2.fromOffset(row[1], row[2]),
+			Size = UDim2.fromOffset(row[3], 1), BackgroundColor3 = color,
+			BackgroundTransparency = row[4] and 1 - math.min(1, row[4] / 3) or 0,
+		})
+		table.insert(runs, run)
+	end
+	return function(tint) for _, run in ipairs(runs) do run.BackgroundColor3 = tint end end
+end
+
+function Window:_bindTheme(callback)
+	self._themeListeners[callback] = true
+	callback(self._theme)
+	return function() self._themeListeners[callback] = nil end
+end
+
+function Window:_closePopup()
+	if self._popup then self._popup:_close() end
+end
+
+function Window:_cancelCapture()
+	local handle = self._capturing
+	self._capturing = nil
+	if handle and not handle._dead then handle._capturing = false handle:_paint() end
+end
+
+function Window:_stopDrag()
+	self._drag, self._dragOwner = nil, nil
+end
+
+function Window:_clearInput()
+	self:_stopDrag()
+	self:_closePopup()
+	self:_cancelCapture()
+	local focused = UIS:GetFocusedTextBox()
+	if focused and focused:IsDescendantOf(self.Gui) then focused:ReleaseFocus() end
+end
+
+function Window:_startDrag(owner, input, callback)
+	if self._dead or not self._open or not Util.pointer(input) then return end
+	self:_stopDrag()
+	self:_closePopup()
+	self._dragOwner = owner
+	self._drag = { input = input, touch = input.UserInputType == Enum.UserInputType.Touch, callback = callback }
+	callback(input.Position)
+end
+
+function Window:_canUse(tab)
+	return not self._dead and self._open and self.Gui.Enabled and self._selected == tab and not tab._dead
+end
+
+function Window:_viewport()
+	return workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+end
+
+function Window:_resize()
+	if self._dead then return end
+	self:_closePopup()
+	local vp = self:_viewport()
+	if vp.X &lt;= 0 or vp.Y &lt;= 0 then return end
+	local inset = GuiService:GetGuiInset()
+	local side, top = 12, math.max(12, inset.Y + 8)
+	local scale = math.max(0.05, math.min(self._userScale, (vp.X - side * 2) / 838, (vp.Y - top - 12) / 535))
+	self._scale.Scale = scale
+	local halfX, halfY = 419 * scale, 267.5 * scale
+	local point = self._position or Vector2.new(vp.X / 2, (vp.Y + top - 12) / 2)
+	local x = math.clamp(point.X, halfX + side, math.max(halfX + side, vp.X - halfX - side))
+	local y = math.clamp(point.Y, halfY + top, math.max(halfY + top, vp.Y - halfY - 12))
+	self._body.Position = UDim2.fromOffset(x, y)
+	if self._position then self._position = Vector2.new(x, y) end
+	self._reopen.Position = UDim2.new(1, -60, 0, top + 8)
+end
+
+function Window:_positionPopup(handle, desiredHeight)
+	local scale = self._scale.Scale
+	local relative = (handle._popupAnchor.AbsolutePosition - self._body.AbsolutePosition) / scale
+	local size = handle._popupAnchor.AbsoluteSize / scale
+	local width = math.clamp(size.X, 80, 814)
+	local below, above = 535 - relative.Y - size.Y - 10, relative.Y - 10
+	local height = math.min(desiredHeight, math.max(below, above))
+	local y = below &gt;= height and relative.Y + size.Y + 3 or relative.Y - height - 3
+	handle._popup.Size = UDim2.fromOffset(width, math.max(30, height))
+	handle._popup.Position = UDim2.fromOffset(math.clamp(relative.X, 8, 830 - width), math.clamp(y, 8, 527 - math.max(30, height)))
+end
+
+function Window.new(options)
+	assert(type(options) == "table", "Window options must be a table")
+	local title = options.Title or "PHO"
+	Util.string(title, "Title")
+	local subtitle = options.Subtitle or "Reusable interface"
+	assert(type(subtitle) == "string", "Subtitle must be a string")
+	local theme = Theme.resolve(options.Theme)
+	local duration = options.AnimationDuration == nil and 0.18 or Util.number(options.AnimationDuration, "AnimationDuration", 0, 5)
+	local scale = options.Scale == nil and 1 or Util.number(options.Scale, "Scale", 0.25, 2)
+	local hotkey = options.ToggleKey == nil and Enum.KeyCode.Insert or keyCode(options.ToggleKey)
+	for _, key in ipairs({ "Visible", "ReopenButton", "ReducedMotion" }) do
+		assert(options[key] == nil or type(options[key]) == "boolean", key .. " must be boolean")
+	end
+	local blurOptions = options.Blur or {}
+	assert(type(blurOptions) == "table", "Blur must be a table")
+	assert(blurOptions.Enabled == nil or type(blurOptions.Enabled) == "boolean", "Blur.Enabled must be boolean")
+	local blurSize = blurOptions.Size == nil and 18 or Util.number(blurOptions.Size, "Blur.Size", 0, 56)
+	local player = Players.LocalPlayer
+	assert(player, "PHO requires Players.LocalPlayer")
+	local parent = options.Parent or player:WaitForChild("PlayerGui")
+	assert(typeof(parent) == "Instance" and parent:IsA("PlayerGui"), "Parent must be a PlayerGui")
+	local order = options.DisplayOrder == nil and 30 or Util.number(options.DisplayOrder, "DisplayOrder", -100000, 100000)
+	assert(order % 1 == 0, "DisplayOrder must be an integer")
+	local self = setmetatable({
+		_dead = false, _open = options.Visible ~= false, _theme = theme,
+		_duration = duration, _reducedMotion = options.ReducedMotion == true,
+		_userScale = scale, _toggleKey = hotkey, _themeListeners = {}, _tabs = {}, _tabIds = {},
+		_values = {}, _controls = {}, _handles = {}, _maid = Util.janitor(), _generation = 0,
+		Changed = Signal.new(), VisibilityChanged = Signal.new(), Destroyed = Signal.new(),
+	}, Window)
+	self.Gui = Util.new("ScreenGui", parent, {
+		Name = "PHO_" .. HttpService:GenerateGUID(false), DisplayOrder = order,
+		IgnoreGuiInset = true, ScreenInsets = Enum.ScreenInsets.None,
+		ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	})
+	self._maid:Add(self.Gui)
+	self._maid:Add(self.Changed)
+	self._maid:Add(self.VisibilityChanged)
+	self._maid:Add(self.Destroyed)
+	local body = Util.new("CanvasGroup", self.Gui, {
+		Name = "Window", Size = UDim2.fromOffset(838, 535), AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5), BackgroundColor3 = theme.Background,
+		BorderSizePixel = 0, GroupTransparency = 1, Visible = self._open, Active = true,
+		Interactable = self._open, ClipsDescendants = true, ZIndex = 2,
+	})
+	self._body = body
+	Util.corner(body, 10)
+	local bodyEdge = Util.stroke(body, theme.Border)
+	self._scale = Util.new("UIScale", body, { Scale = 1 })
+	local sidebar = Util.new("Frame", body, {
+		Name = "Sidebar", Size = UDim2.fromOffset(161, 535), BackgroundColor3 = theme.Surface, BorderSizePixel = 0,
+	})
+	local divider = Util.new("Frame", sidebar, {
+		Name = "Divider", Position = UDim2.fromOffset(160, 0), Size = UDim2.fromOffset(1, 535), BorderSizePixel = 0,
+	})
+	local tintLogo = paintLogo(sidebar, Logo["#logo_two"], 36, -7, theme.Accent)
+	local titleLabel = Util.label(sidebar, title, { Position = UDim2.fromOffset(17, 74), Size = UDim2.fromOffset(129, 25), TextSize = 20 })
+	local subLabel = Util.label(sidebar, subtitle, { Position = UDim2.fromOffset(17, 101), Size = UDim2.fromOffset(129, 20), TextSize = 11 })
+	local tabList = Util.new("ScrollingFrame", sidebar, {
+		Name = "Tabs", Position = UDim2.fromOffset(12, 137), Size = UDim2.fromOffset(137, 320),
+		BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 2,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
+	})
+	Util.new("UIListLayout", tabList, { Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder })
+	self._tabList = tabList
+	local profile = Util.new("Frame", sidebar, { Position = UDim2.fromOffset(9, 477), Size = UDim2.fromOffset(143, 45), BorderSizePixel = 0 })
+	Util.corner(profile, 5)
+	local profileName = Util.label(profile, player.DisplayName, { Position = UDim2.fromOffset(10, 4), Size = UDim2.fromOffset(125, 20), TextSize = 12 })
+	local version = Util.label(profile, "PHO UI · 1.0.0", { Position = UDim2.fromOffset(10, 24), Size = UDim2.fromOffset(125, 17), TextSize = 10 })
+	self._pageTitle = Util.label(body, "Create a tab to begin", { Position = UDim2.fromOffset(180, 17), Size = UDim2.fromOffset(565, 28), TextSize = 18 })
+	self._close = Util.button(body, "×", { Position = UDim2.fromOffset(797, 14), Size = UDim2.fromOffset(25, 28), TextSize = 24, ZIndex = 12 })
+	self._reopen = Util.button(self.Gui, "P", { Name = "Reopen", Size = UDim2.fromOffset(44, 44), TextSize = 22, BackgroundTransparency = 0, ZIndex = 10, Visible = not self._open and options.ReopenButton ~= false })
+	self._showReopen = options.ReopenButton ~= false
+	Util.corner(self._reopen, 8)
+	local reopenEdge = Util.stroke(self._reopen, theme.Border)
+	self._overlay = Util.new("Frame", body, { Name = "Overlay", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 50 })
+	self:_bindTheme(function(t)
+		body.BackgroundColor3 = t.Background bodyEdge.Color = t.Border
+		sidebar.BackgroundColor3 = t.Surface divider.BackgroundColor3 = t.Border
+		tintLogo(t.Accent)
+		titleLabel.TextColor3 = t.Text subLabel.TextColor3 = t.Muted
+		profile.BackgroundColor3 = t.Raised profileName.TextColor3 = t.Text version.TextColor3 = t.Muted
+		self._pageTitle.TextColor3 = t.Text self._close.TextColor3 = t.Muted
+		self._reopen.BackgroundColor3 = t.Surface self._reopen.TextColor3 = t.Accent reopenEdge.Color = t.Border
+		tabList.ScrollBarImageColor3 = t.Accent
+	end)
+	self._blur = Blur.new({ Enabled = blurOptions.Enabled ~= false, Size = blurSize }, self._reducedMotion and 0 or duration)
+	self._maid:Add(self._blur)
+	self._maid:Add(self._close.Activated:Connect(function() self:Hide() end))
+	self._maid:Add(self._reopen.Activated:Connect(function() self:Show() end))
+	local dragHit = Util.button(body, "", { Name = "DragHandle", Position = UDim2.fromOffset(163, 0), Size = UDim2.fromOffset(620, 13), ZIndex = 11, Selectable = false })
+	self._maid:Add(dragHit.InputBegan:Connect(function(input)
+		if not Util.pointer(input) then return end
+		local start, point = input.Position, self._body.AbsolutePosition + self._body.AbsoluteSize / 2
+		self:_startDrag(self, input, function(pos)
+			self._position = point + Vector2.new(pos.X - start.X, pos.Y - start.Y)
+			self:_resize()
+		end)
+	end))
+	self._maid:Add(UIS.InputChanged:Connect(function(input)
+		local drag = self._drag
+		if drag and ((drag.touch and input == drag.input) or (not drag.touch and input.UserInputType == Enum.UserInputType.MouseMovement)) then drag.callback(input.Position) end
+	end))
+	self._maid:Add(UIS.InputEnded:Connect(function(input)
+		local drag = self._drag
+		if drag and (input == drag.input or (not drag.touch and input.UserInputType == Enum.UserInputType.MouseButton1)) then self:_stopDrag() end
+	end))
+	self._maid:Add(UIS.WindowFocusReleased:Connect(function() self:_clearInput() end))
+	self._maid:Add(UIS.InputBegan:Connect(function(input, processed)
+		self._consumedInput = nil
+		if self._capturing then
+			if input.KeyCode ~= Enum.KeyCode.Unknown and not processed and not UIS:GetFocusedTextBox() then
+				local handle = self._capturing
+				self._consumedInput = input
+				self:_cancelCapture()
+				if input.KeyCode ~= Enum.KeyCode.Escape then handle:SetValue(input.KeyCode) end
+			end
+			return
+		end
+		if input.KeyCode == Enum.KeyCode.Escape and self._popup then self:_closePopup() return end
+		if not processed and not UIS:GetFocusedTextBox() and input.KeyCode == self._toggleKey then
+			self._consumedInput = input
+			self:Toggle()
+		end
+		if self._popup and Util.pointer(input) and not Util.inside(self._popup._popup, input.Position) and not Util.inside(self._popup._popupAnchor, input.Position) then self:_closePopup() end
+	end))
+	local viewportConnection
+	local function watchCamera()
+		if viewportConnection then viewportConnection:Disconnect() end
+		local camera = workspace.CurrentCamera
+		viewportConnection = camera and camera:GetPropertyChangedSignal("ViewportSize"):Connect(function() self:_stopDrag() self:_resize() end)
+		self:_resize()
+	end
+	self._maid:Add(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(watchCamera))
+	self._maid:Add(function() if viewportConnection then viewportConnection:Disconnect() end end)
+	self._maid:Add(self.Gui:GetPropertyChangedSignal("Enabled"):Connect(function()
+		if not self.Gui.Enabled then self:_clearInput() end
+		self._blur:SetOpen(self._open and self.Gui.Enabled, true)
+	end))
+	self._maid:Add(self.Gui.Destroying:Connect(function() self:Destroy() end))
+	watchCamera()
+	self:_animateVisibility(true)
+	return self
+end
+
+function Window:_animateVisibility(instant)
+	self._generation += 1
+	local generation = self._generation
+	if self._fadeComplete then self._fadeComplete:Disconnect() self._fadeComplete = nil end
+	if self._fade then self._fade:Cancel() self._fade = nil end
+	self._body.Interactable = self._open
+	self._reopen.Visible = not self._open and self._showReopen
+	self._blur:SetOpen(self._open and self.Gui.Enabled, instant or self._reducedMotion)
+	local target = self._open and 0 or 1
+	if instant or self._duration == 0 or self._reducedMotion then
+		self._body.GroupTransparency = target self._body.Visible = self._open
+		return
+	end
+	self._body.Visible = true
+	local tween = TweenService:Create(self._body, TweenInfo.new(self._duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { GroupTransparency = target })
+	self._fade = tween
+	self._fadeComplete = tween.Completed:Connect(function(status)
+		if self._dead or self._generation ~= generation then return end
+		if status == Enum.PlaybackState.Completed then self._body.Visible = self._open end
+		if self._fadeComplete then self._fadeComplete:Disconnect() self._fadeComplete = nil end
+		self._fade = nil
+	end)
+	tween:Play()
+end
+
+function Window:SetVisible(visible)
+	alive(self)
+	assert(type(visible) == "boolean", "Visible must be boolean")
+	if visible then self.Gui.Enabled = true end
+	if self._open == visible then return self end
+	self:_clearInput()
+	if self._dead then return self end
+	self._open = visible
+	self:_animateVisibility(false)
+	self.VisibilityChanged:Fire(visible)
+	return self
+end
+
+function Window:Show() return self:SetVisible(true) end
+function Window:Hide() return self:SetVisible(false) end
+function Window:Toggle() return self:SetVisible(not self._open) end
+function Window:IsVisible() alive(self) return self._open and self.Gui.Enabled end
+function Window:SetToggleKey(key) alive(self) self._toggleKey = keyCode(key) return self end
+function Window:SetBlur(settings) alive(self) self._blur:Configure(settings) return self end
+function Window:GetTheme() alive(self) return Util.copy(self._theme) end
+function Window:GetValues() alive(self) return Util.copy(self._values) end
+function Window:GetControl(id) alive(self) return self._controls[id] end
+
+function Window:GetValue(id)
+	alive(self)
+	assert(self._controls[id], "Unknown control Id: " .. tostring(id))
+	return self._values[id]
+end
+
+function Window:SetValue(id, value, silent)
+	alive(self)
+	assert(self._controls[id], "Unknown control Id: " .. tostring(id))
+	self._controls[id]:SetValue(value, silent)
+	return self
+end
+
+function Window:ApplyValues(values, silent)
+	alive(self)
+	assert(type(values) == "table", "Values must be a table")
+	local prepared, ids = {}, {}
+	for id, value in pairs(values) do
+		local handle = self._controls[id]
+		assert(handle, "Unknown control Id: " .. tostring(id))
+		prepared[id] = handle._normalize(value)
+		table.insert(ids, id)
+	end
+	table.sort(ids)
+	local changed = {}
+	for _, id in ipairs(ids) do
+		local handle = self._controls[id]
+		if handle._value ~= prepared[id] then
+			handle:SetValue(prepared[id], true)
+			table.insert(changed, handle)
+		end
+	end
+	if not silent then
+		for _, handle in ipairs(changed) do
+			if self._dead then break end
+			if not handle._dead then
+				handle.Changed:Fire(handle._value)
+				if not self._dead and not handle._dead then self.Changed:Fire(handle.Id, handle._value) end
+			end
+		end
+	end
+	return self
+end
+
+function Window:Reset(silent)
+	alive(self)
+	local defaults = {}
+	for id, handle in pairs(self._controls) do defaults[id] = handle._default end
+	return self:ApplyValues(defaults, silent)
+end
+
+function Window:ExportConfig()
+	alive(self)
+	local values = self:GetValues()
+	for id, handle in pairs(self._controls) do
+		if handle.Kind == "Keybind" then values[id] = values[id].Name end
+	end
+	return HttpService:JSONEncode({ Version = 1, Values = values })
+end
+
+function Window:ImportConfig(json, silent)
+	alive(self)
+	assert(type(json) == "string" and #json &lt;= 65536, "Config must be a JSON string of at most 64 KiB")
+	local ok, config = pcall(function() return HttpService:JSONDecode(json) end)
+	assert(ok and type(config) == "table", "Invalid JSON config")
+	assert(config.Version == 1, "Unsupported config Version")
+	assert(type(config.Values) == "table", "Config.Values must be a table")
+	local values = Util.copy(config.Values)
+	for id, value in pairs(values) do
+		local handle = self._controls[id]
+		assert(handle, "Unknown control Id: " .. tostring(id))
+		if handle.Kind == "Keybind" then
+			assert(type(value) == "string", "Saved keybind must be a KeyCode name")
+			local valid, key = pcall(function() return Enum.KeyCode[value] end)
+			assert(valid and key, "Unknown saved KeyCode: " .. tostring(value))
+			values[id] = key
+		end
+	end
+	return self:ApplyValues(values, silent)
+end
+
+function Window:SetTheme(overrides)
+	alive(self)
+	self._theme = Theme.resolve(overrides, self._theme)
+	local callbacks = {}
+	for callback in pairs(self._themeListeners) do table.insert(callbacks, callback) end
+	for _, callback in ipairs(callbacks) do if self._themeListeners[callback] then callback(self._theme) end end
+	return self
+end
+
+function Window:SetScale(scale)
+	alive(self)
+	self._userScale = Util.number(scale, "Scale", 0.25, 2)
+	self:_resize()
+	return self
+end
+
+function Window:SetReducedMotion(enabled)
+	alive(self)
+	assert(type(enabled) == "boolean", "ReducedMotion must be boolean")
+	self._reducedMotion = enabled
+	self._blur:SetDuration(enabled and 0 or self._duration)
+	self:_animateVisibility(true)
+	return self
+end
+
+function Window:Center()
+	alive(self)
+	self._position = nil
+	self:_resize()
+	return self
+end
+
+function Window:AddTab(options)
+	alive(self)
+	options = options or {}
+	assert(type(options) == "table", "Tab options must be a table")
+	local name = Util.string(options.Name, "Tab.Name")
+	local id = Util.string(options.Id or name, "Tab.Id")
+	assert(not self._tabIds[id], "Duplicate tab Id: " .. id)
+	local tab = setmetatable({ Id = id, Name = name, _window = self, _maid = Util.janitor(), _sections = {}, _dead = false }, Tab)
+	local hit = Util.button(self._tabList, name, { Size = UDim2.new(1, -3, 0, 33), BackgroundTransparency = 0, TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = #self._tabs + 1 })
+	Util.new("UIPadding", hit, { PaddingLeft = UDim.new(0, 12) })
+	Util.corner(hit, 5)
+	tab._maid:Add(hit)
+	local stripe = Util.new("Frame", hit, { Position = UDim2.fromOffset(0, 6), Size = UDim2.fromOffset(2, 21), BorderSizePixel = 0 })
+	local scroll = Util.new("ScrollingFrame", self._body, {
+		Name = "Tab_" .. id, Position = UDim2.fromOffset(179, 60), Size = UDim2.fromOffset(643, 461),
+		Visible = false, BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(),
+	})
+	tab._maid:Add(scroll)
+	tab._scroll, tab._columns = scroll, {}
+	for i = 1, 2 do
+		local column = Util.new("Frame", scroll, {
+			Name = "Column" .. i, Position = UDim2.new((i - 1) * 0.5, (i - 1) * 6, 0, 0),
+			Size = UDim2.new(0.5, -12, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1, BorderSizePixel = 0,
+		})
+		Util.new("UIListLayout", column, { Padding = UDim.new(0, 14), SortOrder = Enum.SortOrder.LayoutOrder })
+		tab._columns[i] = column
+	end
+	function tab:_paint(t)
+		local selected = self._window._selected == self
+		hit.BackgroundColor3 = selected and t.Raised or t.Surface
+		hit.TextColor3 = selected and t.Text or t.Muted
+		stripe.BackgroundColor3 = t.Accent stripe.Visible = selected
+		scroll.ScrollBarImageColor3 = t.Accent
+	end
+	tab._maid:Add(self:_bindTheme(function(t) tab:_paint(t) end))
+	tab._maid:Add(hit.Activated:Connect(function() tab:Select() end))
+	self._tabIds[id] = tab
+	table.insert(self._tabs, tab)
+	if not self._selected then tab:Select() end
+	return tab
+end
+
+function Window:SelectTab(id)
+	alive(self)
+	assert(self._tabIds[id], "Unknown tab Id: " .. tostring(id))
+	self._tabIds[id]:Select()
+	return self
+end
+
+function Tab:Select()
+	assert(not self._dead and not self._window._dead, "Tab is destroyed")
+	local window = self._window
+	window:_clearInput()
+	if self._dead or window._dead then return self end
+	window._selected = self
+	window._pageTitle.Text = self.Name
+	for _, tab in ipairs(window._tabs) do tab._scroll.Visible = tab == self tab:_paint(window._theme) end
+	return self
+end
+
+function Tab:AddSection(options)
+	assert(not self._dead and not self._window._dead, "Tab is destroyed")
+	options = options or {}
+	assert(type(options) == "table", "Section options must be a table")
+	local title = Util.string(options.Title, "Section.Title")
+	local column = options.Column or 1
+	assert(column == 1 or column == 2, "Section.Column must be 1 or 2")
+	local section = setmetatable({
+		_tab = self, _window = self._window, _maid = Util.janitor(), _handles = {}, _order = 0, _dead = false,
+	}, Section)
+	local frame = Util.new("Frame", self._columns[column], {
+		Name = title, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BorderSizePixel = 0, LayoutOrder = #self._sections + 1,
+	})
+	section.Instance = frame
+	section._maid:Add(frame)
+	Util.corner(frame, 6)
+	local edge = Util.stroke(frame, self._window._theme.Border)
+	local caption = Util.label(frame, title, { Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 23) })
+	local divider = Util.new("Frame", frame, { Position = UDim2.fromOffset(13, 38), Size = UDim2.new(1, -26, 0, 1), BorderSizePixel = 0 })
+	section._content = Util.new("Frame", frame, {
+		Name = "Controls", Position = UDim2.fromOffset(13, 48), Size = UDim2.new(1, -26, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, BorderSizePixel = 0,
+	})
+	Util.new("UIListLayout", section._content, { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
+	Util.new("UIPadding", section._content, { PaddingBottom = UDim.new(0, 10) })
+	section._maid:Add(self._window:_bindTheme(function(t)
+		frame.BackgroundColor3 = t.Surface edge.Color = t.Border caption.TextColor3 = t.Muted divider.BackgroundColor3 = t.Border
+	end))
+	table.insert(self._sections, section)
+	return section
+end
+
+for _, kind in ipairs({ "Toggle", "Slider", "Dropdown", "Textbox", "Button", "Label", "Keybind" }) do
+	Section["Add" .. kind] = function(self, options) return Controls[kind](self, options) end
+end
+
+function Section:Destroy()
+	if self._dead then return end
+	self._dead = true
+	local handles = {}
+	for handle in pairs(self._handles) do table.insert(handles, handle) end
+	for _, handle in ipairs(handles) do handle:Destroy() end
+	self._maid:Destroy()
+	local index = table.find(self._tab._sections, self)
+	if index then table.remove(self._tab._sections, index) end
+end
+
+function Tab:Destroy()
+	if self._dead then return end
+	self._dead = true
+	while #self._sections &gt; 0 do self._sections[1]:Destroy() end
+	self._maid:Destroy()
+	local window = self._window
+	window._tabIds[self.Id] = nil
+	local index = table.find(window._tabs, self)
+	if index then table.remove(window._tabs, index) end
+	if window._selected == self then
+		window._selected = nil
+		if not window._dead then
+			if window._tabs[1] then window._tabs[1]:Select() else window._pageTitle.Text = "Create a tab to begin" end
+		end
+	end
+end
+
+function Window:Destroy()
+	if self._dead then return end
+	self._dead = true
+	self:_clearInput()
+	if self._fadeComplete then self._fadeComplete:Disconnect() end
+	if self._fade then self._fade:Cancel() end
+	while #self._tabs &gt; 0 do self._tabs[1]:Destroy() end
+	self.Destroyed:Fire()
+	self._maid:Destroy()
+	table.clear(self._themeListeners)
+	table.clear(self._values)
+	table.clear(self._controls)
+	table.clear(self._handles)
+end
+
+return Window
+</ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>
